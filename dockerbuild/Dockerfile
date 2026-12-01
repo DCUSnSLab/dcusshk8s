@@ -35,4 +35,32 @@ RUN apt-get update && apt-get install -y jq dos2unix netcat-openbsd python3-requ
 COPY run /usr/local/bin/run
 RUN dos2unix /usr/local/bin/run && chmod +x /usr/local/bin/run
 
+# 실험 작업 7종(kda-task)과 그 데이터, 라이브러리. 판은 11/9 실험 3, 12/01 작업 특성 측정과 같다.
+# 데이터는 /usr/local/share/kda 아래 둔다(커널 소스, MNIST 는 root 읽기 전용). 사용자 PVC 를 처음 준비할 때 init 컨테이너가
+# /usr 를 복사하고 /home 은 복사하지 않기 때문이다. 홈에는 작업 결과만 쓰므로 run 끝의 소유권 정리(find, chown)도 짧다.
+# 파일 작업 입력(256MiB 파일, 4KiB 파일 5만 개)은 Filebench 를 setarch -R 로 돌려야 만들 수 있어(빌드 안에서는 막힐 수 있음)
+# 이미지가 아니라 사용자 파드에서 한 번 만든다(sudo kda-task prep, 실험 전 준비 단계). Filebench 가 입력 파일을 다시 쓸 때
+# 쓰기 가능으로 열기 때문에 입력 파일은 작업 사용자 소유로 둔다.
+RUN apt-get update && apt-get install -y flex bison bc libelf-dev libssl-dev xz-utils autoconf automake libtool \
+    && rm -rf /var/lib/apt/lists/*
+ARG FILEBENCH_VERSION=1.5-alpha3
+RUN mkdir /tmp/fbsrc && cd /tmp/fbsrc \
+    && curl -fsSL https://codeload.github.com/filebench/filebench/tar.gz/refs/tags/${FILEBENCH_VERSION} | tar -xz --strip-components=1 \
+    && libtoolize -q && aclocal && autoheader && automake --add-missing && autoconf && ./configure -q \
+    && make -s -j2 && make install > /dev/null && cd / && rm -rf /tmp/fbsrc
+RUN python3 -m pip install --no-cache-dir 'pip==24.0' \
+    && python3 -m pip install --no-cache-dir torch==2.4.1+cpu torchvision==0.19.1+cpu \
+       --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+ARG KERNEL_VERSION=6.6
+RUN mkdir -p /usr/local/share/kda && cd /usr/local/share/kda \
+    && curl -fsSL https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz | tar -xJ \
+    && make -C linux-${KERNEL_VERSION} -s mrproper && chmod -R a-w linux-${KERNEL_VERSION}
+COPY kda_mnist.py /usr/local/share/kda/mnist/kda_mnist.py
+# 추론에 쓸 고정 모델은 이미지에서 한 번 학습해 모든 사용자가 같은 파일을 쓴다(학습 조건은 train 작업과 같다).
+RUN cd /usr/local/share/kda/mnist && python3 kda_mnist.py download --data data \
+    && python3 kda_mnist.py train --data data --iters 300 --batch 64 --threads 1 --out model_fixed.pt \
+    && sha256sum model_fixed.pt
+COPY kda-task /usr/local/bin/kda-task
+RUN dos2unix /usr/local/bin/kda-task && chmod 755 /usr/local/bin/kda-task
+
 USER dcuuser

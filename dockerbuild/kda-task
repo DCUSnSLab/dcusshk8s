@@ -1,0 +1,186 @@
+#!/bin/bash
+# 실험 작업 7종(작업 특성 측정과 본실험이 같은 명령을 쓴다).
+#
+#   kda-task <작업> <출력 폴더> [양] [제한 초]
+#   sudo kda-task prep          # 파일 작업 입력(읽기 전용, root 소유)을 한 번 만든다
+#
+# 작업과 양(기본값은 계획서 3절):
+#   cpu          제곱근 반복 수(기본 163192087 = 로컬 30초 분량, 11/16 보정 초당 5,439,736 회)
+#   train        MNIST 학습 반복 수(기본 300, 배치 64, 스레드 1)
+#   infer        MNIST 추론 이미지 수(기본 10000, 배치 1000, 스레드 1, 고정 모델)
+#   kernel       리눅스 6.6 tinyconfig 설정과 빌드(make -j1, 소스 밖 빌드, 결과는 출력 폴더)
+#   seqread      256MiB 파일 순차 읽기 통과 횟수(기본 1, 128KiB 단위)
+#   smallread    4KiB 파일 읽기 수(기본 50000, 5만 개 파일 묶음에서)
+#   smallcreate  4KiB 파일 만들기 수(기본 5000, 출력 폴더에)
+# 데이터와 프로그램은 KDA_SHARE(기본 /usr/local/share/kda) 아래 두고(커널 소스, MNIST 는 root 읽기 전용, 파일 작업 입력은 작업 사용자 소유), 결과만 출력 폴더에 쓴다.
+# 제한 초를 주면 그 시간에 SIGALRM 으로 끝낸다(종료 코드 142, 시뮬레이터의 실행 시간 제한 판정과 같다).
+# 끝에 KDA_JOB work_s=<작업 시간> 을 찍는다. 파일 작업은 Filebench 가 처리한 연산 수가 의도와 다르면 실패(종료 코드 3)다.
+set -o pipefail
+
+SHARE="${KDA_SHARE:-/usr/local/share/kda}"
+FB="${KDA_FILEBENCH:-/usr/local/bin/filebench}"
+task="$1"
+out="$2"
+amount="$3"
+limit="$4"
+
+die() { echo "kda-task: $*" >&2; exit 2; }
+
+# Filebench 1.5-alpha3 의 finishoncount 는 반복 안의 모든 flowop(자기 자신 포함, 반복당 k 개)을 세고, 셈이 값에 닿은 뒤
+# 반복을 한 번 더 돈다. 그래서 정확히 n 번 반복하려면 값 = k * (n - 1) 이다(12/01 측정 시범 8개 관측과 맞음).
+fb_finish() { echo $(( $2 * ($1 - 1) )); }
+
+# 1.5 는 주소 무작위화가 켜져 있으면 작업 프로세스가 죽고 종료 코드는 0 이다. 그래서 setarch -R 로 돌리고 IO Summary 줄로 성공을 가린다.
+fb_run() {
+    local f="$1" want="$2" o
+    o=$(setarch "$(uname -m)" -R "$FB" -f "$f" 2>&1)
+    echo "$o" | tail -n 25
+    local got
+    got=$(echo "$o" | sed -n 's/.*IO Summary: *\([0-9][0-9]*\) ops.*/\1/p' | tail -n 1)
+    [ -n "$got" ] || return 3
+    [ -z "$want" ] || [ "$got" = "$want" ] || { echo "kda-task: Filebench ops $got, 의도 $want" >&2; return 3; }
+    return 0
+}
+
+prep() {
+    # root 로 한 번(sudo kda-task prep). 이미지 빌드 안에서는 setarch -R 이 막힐 수 있어 파드에서 만든다.
+    [ "$(id -u)" = 0 ] || die "prep 은 root 로(sudo kda-task prep)"
+    [ -f "$SHARE/fb/.prepared" ] && { echo "KDA_PREP 이미 있음"; return 0; }
+    mkdir -p "$SHARE/fb/seq" "$SHARE/fb/rd" /tmp/kda-prep || return 1
+    cat > /tmp/kda-prep/seq.f <<EOF
+set \$dir=$SHARE/fb/seq
+define file name=bigfile,path=\$dir,size=256m,prealloc,reuse
+define process name=seqread,instances=1
+{
+  thread name=seqreadthread,memsize=128k,instances=1
+  {
+    flowop read name=seqread1,filename=bigfile,iosize=128k
+    flowop finishoncount name=finish,value=1
+  }
+}
+run 1
+EOF
+    cat > /tmp/kda-prep/rd.f <<EOF
+set \$dir=$SHARE/fb/rd
+define fileset name=rdset,path=\$dir,size=4k,entries=50000,dirwidth=1000,prealloc=100,reuse
+define process name=fileread,instances=1
+{
+  thread name=filereadthread,memsize=10m,instances=1
+  {
+    flowop openfile name=openfile1,filesetname=rdset,fd=1
+    flowop readwholefile name=readfile1,fd=1,iosize=4k
+    flowop closefile name=closefile1,fd=1
+    flowop finishoncount name=finish,value=1
+  }
+}
+run 1
+EOF
+    fb_run /tmp/kda-prep/seq.f "" && fb_run /tmp/kda-prep/rd.f "" || { echo "kda-task: prep 실패" >&2; return 1; }
+    # Filebench 는 있는 입력 파일을 다시 쓸 때(reuse) 쓰기 가능으로 열어 확인한다. root 소유 읽기 전용이면 "Re-use 실패"로
+    # 멈춘다(12/01 test99 시험). 작업은 읽기만 하므로 입력 파일만 작업 사용자(uid 1000, dcuuser) 소유로 둔다.
+    chown -R 1000:1000 "$SHARE/fb/seq" "$SHARE/fb/rd"
+    touch "$SHARE/fb/.prepared"
+    rm -rf /tmp/kda-prep
+    echo "KDA_PREP 끝"
+}
+
+[ -n "$task" ] || die "작업 이름이 없다"
+if [ "$task" = prep ]; then prep; exit $?; fi
+[ -n "$out" ] || die "출력 폴더가 없다"
+mkdir -p "$out" || die "출력 폴더를 만들지 못함: $out"
+
+work() {
+    case "$task" in
+    cpu)
+        local n="${amount:-163192087}"
+        python3 -c "import math
+x = 0.0
+for i in range($n):
+    x += math.sqrt(i % 1000000)"
+        ;;
+    train)
+        python3 "$SHARE/mnist/kda_mnist.py" train --data "$SHARE/mnist/data" --iters "${amount:-300}" --batch 64 --threads 1 \
+            --out "$out/model.pt"
+        ;;
+    infer)
+        python3 "$SHARE/mnist/kda_mnist.py" infer --data "$SHARE/mnist/data" --model "$SHARE/mnist/model_fixed.pt" \
+            --images "${amount:-10000}" --batch 1000 --threads 1 --out "$out/pred.txt"
+        ;;
+    kernel)
+        make -C "$SHARE/linux-6.6" O="$out/kb" -s tinyconfig > /dev/null && make -C "$SHARE/linux-6.6" O="$out/kb" -s -j1 2>&1 | tail -n 5
+        ;;
+    seqread)
+        local n=$(( ${amount:-1} * 2048 ))
+        cat > "$out/seq.f" <<EOF
+set \$dir=$SHARE/fb/seq
+define file name=bigfile,path=\$dir,size=256m,prealloc,reuse
+define process name=seqread,instances=1
+{
+  thread name=seqreadthread,memsize=128k,instances=1
+  {
+    flowop read name=seqread1,filename=bigfile,iosize=128k
+    flowop finishoncount name=finish,value=$(fb_finish "$n" 2)
+  }
+}
+run 3600
+EOF
+        fb_run "$out/seq.f" "$n"
+        ;;
+    smallread)
+        local n="${amount:-50000}"
+        cat > "$out/rd.f" <<EOF
+set \$dir=$SHARE/fb/rd
+define fileset name=rdset,path=\$dir,size=4k,entries=50000,dirwidth=1000,prealloc=100,reuse
+define process name=fileread,instances=1
+{
+  thread name=filereadthread,memsize=10m,instances=1
+  {
+    flowop openfile name=openfile1,filesetname=rdset,fd=1
+    flowop readwholefile name=readfile1,fd=1,iosize=4k
+    flowop closefile name=closefile1,fd=1
+    flowop finishoncount name=finish,value=$(fb_finish "$n" 4)
+  }
+}
+run 3600
+EOF
+        fb_run "$out/rd.f" $(( 3 * n ))
+        ;;
+    smallcreate)
+        local n="${amount:-5000}"
+        cat > "$out/cr.f" <<EOF
+set \$dir=$out/cr
+define fileset name=crset,path=\$dir,size=4k,entries=$n,dirwidth=1000,prealloc=0
+define process name=filecreate,instances=1
+{
+  thread name=filecreatethread,memsize=10m,instances=1
+  {
+    flowop createfile name=createfile1,filesetname=crset,fd=1
+    flowop writewholefile name=writefile1,fd=1,iosize=4k
+    flowop closefile name=closefile1,fd=1
+    flowop finishoncount name=finish,value=$(fb_finish "$n" 4)
+  }
+}
+run 3600
+EOF
+        fb_run "$out/cr.f" $(( 3 * n ))
+        ;;
+    *)
+        die "모르는 작업: $task"
+        ;;
+    esac
+}
+
+t0=$(date +%s.%N)
+if [ -n "$limit" ]; then
+    # 하위 프로세스까지 같은 프로세스 묶음으로 SIGALRM 을 받는다. --preserve-status 로 종료 코드 142(128 + 14)를 돌려준다.
+    export -f work fb_run fb_finish die
+    export task out amount SHARE FB
+    timeout --preserve-status -s ALRM "$limit" bash -c work
+    rc=$?
+else
+    work
+    rc=$?
+fi
+t1=$(date +%s.%N)
+echo "KDA_JOB work_s=$(python3 -c "print('%.3f' % ($t1 - $t0))")"
+exit $rc
