@@ -10,8 +10,8 @@
 #   infer        MNIST 추론 이미지 수(기본 10000, 배치 1000, 스레드 1, 고정 모델)
 #   kernel       리눅스 6.6 tinyconfig 설정과 빌드(make -j1, 소스 밖 빌드, 결과는 출력 폴더)
 #   seqread      256MiB 파일 순차 읽기 통과 횟수(기본 1, 128KiB 단위)
-#   smallread    4KiB 파일 읽기 수(기본 50000, 5만 개 파일 묶음에서)
-#   smallcreate  4KiB 파일 만들기 수(기본 5000, 출력 폴더에)
+#   smallread    4KiB 파일 읽기 수(기본 10000, 1만 개 입력 파일 모음에서, 모음보다 많이 읽지 않는다)
+#   smallcreate  4KiB 파일 만들기 수(기본 10000, 출력 폴더에)
 # 데이터와 프로그램은 KDA_SHARE(기본 /usr/local/share/kda) 아래 두고(커널 소스, MNIST 는 root 읽기 전용, 파일 작업 입력은 작업 사용자 소유), 결과만 출력 폴더에 쓴다.
 # 제한 초를 주면 그 시간에 SIGALRM 으로 끝낸다(종료 코드 142, 시뮬레이터의 실행 시간 제한 판정과 같다).
 # 끝에 KDA_JOB work_s=<작업 시간> 을 찍는다. 파일 작업은 Filebench 가 처리한 연산 수가 의도와 다르면 실패(종료 코드 3)다.
@@ -25,6 +25,11 @@ amount="$3"
 limit="$4"
 
 die() { echo "kda-task: $*" >&2; exit 2; }
+
+# 작은 파일 읽기 입력 모음의 파일 수. Filebench 는 시작할 때 모음에 선언된 파일을 모두 확인하므로(reuse), 모음을 읽는 수와 같게 두어
+# 작업이 읽지 않는 파일의 확인 시간이 들어가지 않게 한다(12/02, 이전 5만 개 모음은 1만 개를 읽어도 5만 개를 확인했다).
+RD_FILES=10000
+RD_DIR="$SHARE/fb/rd10k"
 
 # Filebench 1.5-alpha3 의 finishoncount 는 반복 안의 모든 flowop(자기 자신 포함, 반복당 k 개)을 세고, 셈이 값에 닿은 뒤
 # 반복을 한 번 더 돈다. 그래서 정확히 n 번 반복하려면 값 = k * (n - 1) 이다(12/01 측정 시범 8개 관측과 맞음).
@@ -45,8 +50,10 @@ fb_run() {
 prep() {
     # root 로 한 번(sudo kda-task prep). 이미지 빌드 안에서는 setarch -R 이 막힐 수 있어 파드에서 만든다.
     [ "$(id -u)" = 0 ] || die "prep 은 root 로(sudo kda-task prep)"
-    [ -f "$SHARE/fb/.prepared" ] && { echo "KDA_PREP 이미 있음"; return 0; }
-    mkdir -p "$SHARE/fb/seq" "$SHARE/fb/rd" /tmp/kda-prep || return 1
+    # .prepared2: 1만 개 읽기 모음이 생긴 판. 이전 판(.prepared, 5만 개 모음 $SHARE/fb/rd)이 있는 작업 공간도 다시 돌리면 1만 개 모음을
+    # 새 폴더에 만든다(큰 파일은 있으면 그대로 다시 쓴다). 파일 배치가 모음 크기에 따라 달라질 수 있어 이전 폴더는 쓰지 않는다.
+    [ -f "$SHARE/fb/.prepared2" ] && { echo "KDA_PREP 이미 있음"; return 0; }
+    mkdir -p "$SHARE/fb/seq" "$RD_DIR" /tmp/kda-prep || return 1
     cat > /tmp/kda-prep/seq.f <<EOF
 set \$dir=$SHARE/fb/seq
 define file name=bigfile,path=\$dir,size=256m,prealloc,reuse
@@ -61,8 +68,8 @@ define process name=seqread,instances=1
 run 1
 EOF
     cat > /tmp/kda-prep/rd.f <<EOF
-set \$dir=$SHARE/fb/rd
-define fileset name=rdset,path=\$dir,size=4k,entries=50000,dirwidth=1000,prealloc=100,reuse
+set \$dir=$RD_DIR
+define fileset name=rdset,path=\$dir,size=4k,entries=$RD_FILES,dirwidth=1000,prealloc=100,reuse
 define process name=fileread,instances=1
 {
   thread name=filereadthread,memsize=10m,instances=1
@@ -78,8 +85,8 @@ EOF
     fb_run /tmp/kda-prep/seq.f "" && fb_run /tmp/kda-prep/rd.f "" || { echo "kda-task: prep 실패" >&2; return 1; }
     # Filebench 는 있는 입력 파일을 다시 쓸 때(reuse) 쓰기 가능으로 열어 확인한다. root 소유 읽기 전용이면 "Re-use 실패"로
     # 멈춘다(12/01 test99 시험). 작업은 읽기만 하므로 입력 파일만 작업 사용자(uid 1000, dcuuser) 소유로 둔다.
-    chown -R 1000:1000 "$SHARE/fb/seq" "$SHARE/fb/rd"
-    touch "$SHARE/fb/.prepared"
+    chown -R 1000:1000 "$SHARE/fb/seq" "$RD_DIR"
+    touch "$SHARE/fb/.prepared2"
     rm -rf /tmp/kda-prep
     echo "KDA_PREP 끝"
 }
@@ -127,10 +134,11 @@ EOF
         fb_run "$out/seq.f" "$n"
         ;;
     smallread)
-        local n="${amount:-50000}"
+        local n="${amount:-$RD_FILES}"
+        [ "$n" -le "$RD_FILES" ] || die "smallread 는 입력 모음($RD_FILES 개)보다 많이 읽지 않는다: $n"
         cat > "$out/rd.f" <<EOF
-set \$dir=$SHARE/fb/rd
-define fileset name=rdset,path=\$dir,size=4k,entries=50000,dirwidth=1000,prealloc=100,reuse
+set \$dir=$RD_DIR
+define fileset name=rdset,path=\$dir,size=4k,entries=$RD_FILES,dirwidth=1000,prealloc=100,reuse
 define process name=fileread,instances=1
 {
   thread name=filereadthread,memsize=10m,instances=1
@@ -146,7 +154,7 @@ EOF
         fb_run "$out/rd.f" $(( 3 * n ))
         ;;
     smallcreate)
-        local n="${amount:-5000}"
+        local n="${amount:-10000}"
         cat > "$out/cr.f" <<EOF
 set \$dir=$out/cr
 define fileset name=crset,path=\$dir,size=4k,entries=$n,dirwidth=1000,prealloc=0
