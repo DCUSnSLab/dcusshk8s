@@ -549,7 +549,12 @@ class UserPod(LoggingConfigurable):
             # PtyProcess and asyncssh disagree on ordering of terminal size
             ts = ssh_process.get_terminal_size()
             process = PtyProcess.spawn(argv=kubectl_command, dimensions=(ts[1], ts[0]))
-            await ssh_process.redirect(process, process)
+            # 쓰기 쪽(stdin)에는 PTY 번호를 복제해 따로 넘긴다. 읽기와 쓰기가 번호 하나를 같이 쓰면,
+            # 명령이 끝나 읽기 쪽이 번호를 닫은 뒤 같은 번호를 새 세션의 PTY 가 받을 수 있고, 이 세션 채널을
+            # 닫을 때 쓰기 쪽 정리가 그 번호의 읽기 등록을 지워 새 세션의 출력이 사라진다(출력 유실).
+            # 복제한 번호는 이 세션 쓰기 쪽이 끝까지 쥐고 있어 다른 세션에 넘어가지 않는다.
+            pty_writer = os.fdopen(os.dup(process.fd), 'wb', buffering=0)
+            await ssh_process.redirect(stdin=pty_writer, stdout=process)
 
             loop = asyncio.get_running_loop()
 
