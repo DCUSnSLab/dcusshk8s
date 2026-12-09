@@ -506,6 +506,38 @@ def get_terminal_settings():
         return {"verase": 127}
 
 
+def home_filesystem_type():
+    """홈을 담은 마운트의 파일 시스템 종류. /proc/self/mountinfo 에서 홈 경로를 포함하는 가장 깊은 마운트를 고른다.
+    같은 자리에 여러 번 붙었으면 나중 줄(위에 덮인 것)을 쓴다. 알 수 없으면 None."""
+    try:
+        home = os.path.realpath(os.path.expanduser("~"))
+        best_point, best_type = "", None
+        with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+            for line in handle:
+                fields = line.split()
+                if "-" not in fields:
+                    continue
+                point = fields[4].replace("\\040", " ")
+                fs_type = fields[fields.index("-") + 1]
+                inside = point == "/" or home == point or home.startswith(point.rstrip("/") + "/")
+                if inside and len(point) >= len(best_point):
+                    best_point, best_type = point, fs_type
+        return best_type
+    except Exception:
+        return None
+
+
+def home_needs_ownership_fix():
+    """원격 명령이 만든 홈 파일의 소유자를 끝에서 사용자로 바꿔야 하는지.
+
+    SSHFS 홈(사용자 파드 디스크)은 연산 파드 쪽 쓰기를 사용자 파드의 sftp-server 가 sudo 로 받아 새 파일이
+    모두 root 소유가 되므로 바꾼다. NFS 홈은 원격 명령이 사용자 uid 그대로 쓰므로 sudo 로 만든 것만 root 이고
+    나머지는 사용자 소유다. 사용자 파드에서 직접 실행할 때와 같아서 바꾸지 않는다(홈 전체를 훑는 시간도 없앤다).
+    종류를 모르면 지금까지처럼 바꾼다."""
+    fs_type = home_filesystem_type()
+    return not (fs_type or "").startswith("nfs")
+
+
 def fix_ownership(marker_file):
     try:
         home = os.path.expanduser("~")
@@ -683,11 +715,13 @@ def main():
         sock.sendall(f"{json.dumps(header)}\n".encode("utf-8"))
 
         old_tty = termios.tcgetattr(sys.stdin)
-        marker_file = f"/tmp/run_marker_{os.getpid()}"
-        with open(marker_file, "w", encoding="utf-8"):
-            pass
-        timestamp = _time.time() - 1
-        os.utime(marker_file, (timestamp, timestamp))
+        marker_file = None
+        if home_needs_ownership_fix():
+            marker_file = f"/tmp/run_marker_{os.getpid()}"
+            with open(marker_file, "w", encoding="utf-8"):
+                pass
+            timestamp = _time.time() - 1
+            os.utime(marker_file, (timestamp, timestamp))
 
         try:
             tty.setraw(sys.stdin.fileno())
@@ -737,12 +771,13 @@ def main():
                 except Exception:
                     pass
             cleanup(exit_code=None)
-            fix_ownership(marker_file)
-            try:
-                if os.path.exists(marker_file):
-                    os.remove(marker_file)
-            except Exception:
-                pass
+            if marker_file is not None:
+                fix_ownership(marker_file)
+                try:
+                    if os.path.exists(marker_file):
+                        os.remove(marker_file)
+                except Exception:
+                    pass
         if remote_exit_status is None:
             reason = (
                 f"the connection failed ({session_error})"
