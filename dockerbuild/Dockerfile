@@ -44,8 +44,16 @@ RUN dos2unix /usr/local/bin/run && chmod +x /usr/local/bin/run
 RUN apt-get update && apt-get install -y flex bison bc libelf-dev libssl-dev xz-utils autoconf automake libtool \
     && rm -rf /var/lib/apt/lists/*
 ARG FILEBENCH_VERSION=1.5-alpha3
+# Filebench 는 작업 스레드를 출발시킨 뒤(proc_create 의 잠금 풀기) "Running..." 을 찍고 나서야 연산별 집계를 0 으로 지운다
+# (parser_run 등의 stats_clear). 주 프로세스가 그 사이 늦으면 이미 끝난 앞쪽 연산이 결과(IO Summary)에서 빠진다. 멈춤 조건
+# (finishoncount)은 따로 세므로 실제 연산은 의도한 수만큼 하고 보고만 적게 나와, kda-task 의 횟수 검사가 실패(종료 코드 3)로 본다.
+# 그래서 집계 지우기를 잠금 풀기 바로 앞으로 옮기고 "Running..." 뒤의 지우기는 뺀다. 패치가 안 먹으면 빌드를 멈춘다.
 RUN mkdir /tmp/fbsrc && cd /tmp/fbsrc \
     && curl -fsSL https://codeload.github.com/filebench/filebench/tar.gz/refs/tags/${FILEBENCH_VERSION} | tar -xz --strip-components=1 \
+    && perl -0pi -e 's/(\n\t\(void\) pthread_rwlock_unlock\(&filebench_shm->shm_run_lock\);\n\n\tfilebench_shm->shm_starttime)/\n\tstats_clear();$1/' procflow.c \
+    && perl -0pi -e 's/(filebench_log\(LOG_INFO, "Running\.\.\."\);\n)\tstats_clear\(\);\n/$1/g' parser_gram.y \
+    && test "$(grep -c 'stats_clear();' procflow.c)" = 1 \
+    && perl -0ne 'exit 1 if /Running\.\.\."\);\n\tstats_clear/' parser_gram.y \
     && libtoolize -q && aclocal && autoheader && automake --add-missing && autoconf && ./configure -q \
     && make -s -j2 && make install > /dev/null && cd / && rm -rf /tmp/fbsrc
 RUN python3 -m pip install --no-cache-dir 'pip==24.0' \
