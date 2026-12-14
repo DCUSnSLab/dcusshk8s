@@ -6,6 +6,8 @@
     python3 kda_mnist.py download --data DIR
     python3 kda_mnist.py train --data DIR --iters N --batch B --threads T --out FILE
     python3 kda_mnist.py infer --data DIR --model FILE --images N --batch B --threads T --out FILE
+
+infer 의 N 이 시험 자료(1만 장)보다 크면 시험 자료를 처음부터 다시 돈다.
 """
 import argparse
 import sys
@@ -95,15 +97,20 @@ def main():
     model.load_state_dict(torch.load(a.model, weights_only=True))
     model.eval()
     t = stage("load", t)
+    # 시험 자료(1만 장)보다 많이 요청하면 처음부터 다시 돈다(12/14, 작업량을 원격 30초에 맞추려고). 마지막 묶음은 남은 장수만큼 자른다.
     seen, correct, preds = 0, 0, []
     with torch.no_grad():
-        for x, y in loader:
-            p = model(x).argmax(dim=1)
-            correct += int((p == y).sum())
-            preds.extend(p.tolist())
-            seen += len(y)
-            if seen >= a.images:
-                break
+        while seen < a.images:
+            for x, y in loader:
+                left = a.images - seen
+                if len(y) > left:
+                    x, y = x[:left], y[:left]
+                p = model(x).argmax(dim=1)
+                correct += int((p == y).sum())
+                preds.extend(p.tolist())
+                seen += len(y)
+                if seen >= a.images:
+                    break
     t = stage("infer", t)
     with open(a.out, "w") as f:
         f.write("\n".join(map(str, preds)) + "\n")
