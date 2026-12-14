@@ -3,22 +3,26 @@
 #
 #   kda-task <작업> <출력 폴더> [양] [제한 초]
 #   sudo kda-task prep                    # 파일 작업 기본 입력(256MiB 파일, 1만 개 모음)을 한 번 만든다
-#   sudo kda-task prep smallread <개수>   # 그 개수의 작은 파일 읽기 입력 모음을 만든다(있으면 그대로)
-#   sudo kda-task prep seqread <MiB>      # 그 크기의 순차 읽기 파일을 만든다(있으면 그대로)
+#   sudo kda-task prep smallread <개수>   # 그 개수의 작은 파일 읽기 입력 모음을 만들고(있으면 그대로) 읽기 입력으로 정한다
+#   sudo kda-task prep seqread <MiB>      # 그 크기의 순차 읽기 입력 파일을 만들고(있으면 그대로) 읽기 입력으로 정한다
 #
 # 작업과 양(기본값은 계획서 3절):
 #   cpu          제곱근 반복 수(기본 163192087 = 로컬 30초 분량, 11/16 보정 초당 5,439,736 회)
 #   train        MNIST 학습 반복 수(기본 300, 배치 64, 스레드 1)
 #   infer        MNIST 추론 이미지 수(기본 10000, 배치 1000, 스레드 1, 고정 모델, 시험 자료 1만 장보다 많으면 처음부터 다시 돈다)
 #   kernel       리눅스 6.6 tinyconfig 설정과 빌드(make -j1, 소스 밖 빌드, 결과는 출력 폴더)
-#   seqread      순차 읽기 파일 크기 MiB(기본 256, 128KiB 단위로 한 번 끝까지 읽는다, 파일은 prep seqread 로 미리 만든다)
-#   smallread    4KiB 파일 읽기 수(기본 10000, 같은 개수의 입력 모음을 한 번씩 읽는다, 모음은 prep smallread 로 미리 만든다)
+#   seqread      읽을 양 MiB(기본 256). 입력 파일 하나를 128KiB 단위로 읽고, 양이 파일보다 크면 처음부터 다시 읽는다
+#   smallread    읽을 4KiB 파일 수(기본 10000). 입력 모음을 정해진 순서로 한 번씩 열어 읽고, 수가 모음보다 크면 처음부터 다시 읽는다
 #   smallcreate  4KiB 파일 만들기 수(기본 10000, 출력 폴더에)
-# 12/14: 작업량을 원격 30초에 맞추려고 seqread 의 양을 "256MiB 통과 횟수"에서 "파일 크기"로 바꿨다. 같은 파일을 여러 번 읽으면
-# 두 번째부터 메모리 캐시에서 읽어 디스크나 NFS 를 거치지 않기 때문이다. 기본값(256MiB 한 번)은 이전 기본값(1번 통과)과 같은 일이다.
+# 12/14: 실험 3 은 요청마다 작업 길이(양)가 달라 양마다 입력을 따로 둘 수 없다. 그래서 읽기 두 작업은 입력 한 벌(prep 이 정한 것)에서
+# 양만큼 읽는다. 같은 내용을 다시 읽으면 메모리 캐시에서 읽혀 디스크나 NFS 를 거치지 않으므로, 읽은 부분은 곧바로 캐시에서 비운다
+# (posix_fadvise DONTNEED). 그래서 두 번째 바퀴와 같은 사용자의 다음 작업도 읽는 쪽 메모리가 아니라 디스크나 NFS 에서 읽는다.
+# 비우는 것은 읽는 쪽(작업이 도는 파드의 노드) 캐시뿐이다. NFS 서버와 Longhorn 복제본 노드의 캐시는 건드리지 않는다.
+# 읽은 직후 비우기를 하려고 두 작업은 Filebench 대신 dd(iflag=nocache)와 python 으로 읽는다. 입력은 그대로 Filebench 로 만든다.
 # 데이터와 프로그램은 KDA_SHARE(기본 /usr/local/share/kda) 아래 두고(커널 소스, MNIST 는 root 읽기 전용, 파일 작업 입력은 작업 사용자 소유), 결과만 출력 폴더에 쓴다.
 # 제한 초를 주면 그 시간에 SIGALRM 으로 끝낸다(종료 코드 142, 시뮬레이터의 실행 시간 제한 판정과 같다).
-# 끝에 KDA_JOB work_s=<작업 시간> 을 찍는다. 파일 작업은 Filebench 가 처리한 연산 수가 의도와 다르면 실패(종료 코드 3)다.
+# 끝에 KDA_JOB work_s=<작업 시간> 을 찍는다. smallcreate 는 Filebench 가 처리한 연산 수가, 읽기 두 작업은 읽은 양이 의도와
+# 다르면 실패(종료 코드 3)다.
 set -o pipefail
 
 SHARE="${KDA_SHARE:-/usr/local/share/kda}"
@@ -30,16 +34,65 @@ limit="$4"
 
 die() { echo "kda-task: $*" >&2; exit 2; }
 
-# 작은 파일 읽기 입력 모음. Filebench 는 시작할 때 모음에 선언된 파일을 모두 확인하므로(reuse), 모음을 읽는 수와 같게 두어
-# 작업이 읽지 않는 파일의 확인 시간이 들어가지 않게 한다(12/02, 이전 5만 개 모음은 1만 개를 읽어도 5만 개를 확인했다).
-# 그래서 읽는 수마다 모음 폴더가 따로 있다. 1만 개는 12/02 판이 만든 rd10k 를 그대로 쓴다.
+# 작은 파일 읽기 입력 모음. 모음 크기(파일 수)마다 폴더가 따로 있다. 1만 개는 12/02 판이 만든 rd10k 를 그대로 쓴다.
 rd_dir() { if [ "$1" = 10000 ]; then echo "$SHARE/fb/rd10k"; else echo "$SHARE/fb/rd$1"; fi; }
-# 순차 읽기 파일. 크기마다 파일이 따로 있다. 256MiB 는 이전 판이 만든 bigfile 을 그대로 쓴다.
+# 순차 읽기 입력 파일. 크기마다 파일이 따로 있다. 256MiB 는 이전 판이 만든 bigfile 을 그대로 쓴다.
 seq_name() { if [ "$1" = 256 ]; then echo bigfile; else echo "big$1m"; fi; }
 # Filebench 의 define file 은 이름 폴더 아래 00000001/00000001 에 실제 파일을 둔다.
 seq_file() { echo "$SHARE/fb/seq/$(seq_name "$1")/00000001/00000001"; }
 
 is_count() { [[ "$1" =~ ^[1-9][0-9]*$ ]]; }
+
+# 읽기 작업이 쓰는 입력(크기)을 적어 두는 곳. prep seqread, prep smallread 가 마지막에 정한 것을 쓴다.
+SEQ_MARK="$SHARE/fb/seq/.input"
+RD_MARK="$SHARE/fb/.rdinput"
+
+# 순차 읽기 입력 파일 크기(MiB). 정한 것이 없으면 기본 prep 의 256MiB 파일. 파일이 그 크기가 아니면 실패.
+seq_input() {
+    local n
+    n=$(cat "$SEQ_MARK" 2>/dev/null) || n=256
+    is_count "$n" || return 1
+    [ "$(stat -c %s "$(seq_file "$n")" 2>/dev/null)" = "$(( n * 1048576 ))" ] || return 1
+    echo "$n"
+}
+
+# 작은 파일 읽기 입력 모음의 파일 수. 정한 것이 없으면 기본 prep 의 1만 개. 모음과 목록이 없으면 실패.
+rd_input() {
+    local n d
+    n=$(cat "$RD_MARK" 2>/dev/null) || n=10000
+    is_count "$n" || return 1
+    d=$(rd_dir "$n")
+    { [ -f "$d/.ready" ] || { [ "$n" = 10000 ] && [ -f "$SHARE/fb/.prepared2" ]; }; } || return 1
+    [ -f "$d/.list" ] || return 1
+    echo "$n"
+}
+
+# 모음의 파일 목록(이름 순). 작업이 폴더를 훑지 않고 늘 같은 순서로 읽게 한다.
+rd_list() {
+    (cd "$1" && find . -type f ! -name '.*' | sed 's|^\./||' | LC_ALL=C sort) > "$1/.list.tmp" && mv "$1/.list.tmp" "$1/.list"
+}
+
+# 준 파일과 폴더 아래 파일의 메모리 캐시를 비운다(내용은 그대로). 막 만든 입력이 캐시에 남아 첫 작업만 빨라지지 않게 한다.
+# 쓰고 아직 디스크에 안 간 페이지는 비워지지 않으므로 먼저 fsync 한다.
+drop_cache() {
+    python3 - "$@" <<'PY'
+import os
+import sys
+
+for top in sys.argv[1:]:
+    if os.path.isfile(top):
+        paths = [top]
+    else:
+        paths = [os.path.join(root, name) for root, _, names in os.walk(top) for name in names]
+    for path in paths:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+PY
+}
 
 # Filebench 1.5-alpha3 의 finishoncount 는 반복 안의 모든 flowop(자기 자신 포함, 반복당 k 개)을 세고, 셈이 값에 닿은 뒤
 # 반복을 한 번 더 돈다. 그래서 정확히 n 번 반복하려면 값 = k * (n - 1) 이다(12/01 측정 시범 8개 관측과 맞음).
@@ -66,9 +119,44 @@ prep_one() {
     case "$kind" in
     smallread)
         local d; d=$(rd_dir "$n")
-        [ -f "$d/.ready" ] && { echo "KDA_PREP smallread $n 이미 있음"; return 0; }
-        mkdir -p "$d" || return 1
-        cat > "$f" <<EOF
+        if [ -f "$d/.ready" ]; then
+            echo "KDA_PREP smallread $n 이미 있음"
+        else
+            prep_rd_set "$d" "$n" "$f" || return 1
+        fi
+        # 목록과 캐시 비우기는 있던 모음에도 한다(목록이 없던 이전 판 모음).
+        [ -f "$d/.list" ] || rd_list "$d" || return 1
+        [ "$(wc -l < "$d/.list")" = "$n" ] || { echo "kda-task: prep smallread $n 목록의 파일 수가 다르다" >&2; return 1; }
+        drop_cache "$d" || return 1
+        echo "$n" > "$RD_MARK"
+        ;;
+    seqread)
+        local name; name=$(seq_name "$n")
+        mkdir -p "$SHARE/fb/seq" || return 1
+        if [ "$(stat -c %s "$(seq_file "$n")" 2>/dev/null)" = "$(( n * 1048576 ))" ]; then
+            echo "KDA_PREP seqread $n 이미 있음"
+        else
+            prep_seq_file "$n" "$f" || return 1
+        fi
+        # 작업은 작업 사용자로 돈다. 소유자를 늘 맞춘다.
+        chown 1000:1000 "$SHARE/fb/seq"
+        chown -R 1000:1000 "$SHARE/fb/seq/$name"
+        drop_cache "$(seq_file "$n")" || return 1
+        echo "$n" > "$SEQ_MARK"
+        ;;
+    *)
+        die "prep 은 smallread, seqread 만 크기를 받는다: $kind"
+        ;;
+    esac
+    rm -rf /tmp/kda-prep
+    echo "KDA_PREP $kind $n 끝"
+}
+
+# 작은 파일 읽기 입력 모음을 Filebench 로 만든다(4KiB 파일 n 개, 작업 사용자 소유).
+prep_rd_set() {
+    local d="$1" n="$2" f="$3"
+    mkdir -p "$d" || return 1
+    cat > "$f" <<EOF
 set \$dir=$d
 define fileset name=rdset,path=\$dir,size=4k,entries=$n,dirwidth=1000,prealloc=100,reuse
 define process name=fileread,instances=1
@@ -83,19 +171,16 @@ define process name=fileread,instances=1
 }
 run 1
 EOF
-        fb_run "$f" "" || { echo "kda-task: prep smallread $n 실패" >&2; return 1; }
-        chown -R 1000:1000 "$d"
-        touch "$d/.ready"
-        ;;
-    seqread)
-        local name; name=$(seq_name "$n")
-        mkdir -p "$SHARE/fb/seq" || return 1
-        if [ "$(stat -c %s "$(seq_file "$n")" 2>/dev/null)" = "$(( n * 1048576 ))" ]; then
-            # 작업은 작업 사용자로 돌고 Filebench 는 있는 파일을 쓰기 가능으로 열어 확인하므로 소유자를 늘 맞춘다.
-            chown -R 1000:1000 "$SHARE/fb/seq/$name"
-            echo "KDA_PREP seqread $n 이미 있음"; return 0
-        fi
-        cat > "$f" <<EOF
+    fb_run "$f" "" || { echo "kda-task: prep smallread $n 실패" >&2; return 1; }
+    chown -R 1000:1000 "$d"
+    touch "$d/.ready"
+}
+
+# 순차 읽기 입력 파일을 Filebench 로 만든다(n MiB 파일 하나).
+prep_seq_file() {
+    local n="$1" f="$2" name
+    name=$(seq_name "$n")
+    cat > "$f" <<EOF
 set \$dir=$SHARE/fb/seq
 define file name=$name,path=\$dir,size=${n}m,prealloc,reuse
 define process name=seqread,instances=1
@@ -108,16 +193,7 @@ define process name=seqread,instances=1
 }
 run 1
 EOF
-        fb_run "$f" "" || { echo "kda-task: prep seqread $n 실패" >&2; return 1; }
-        chown 1000:1000 "$SHARE/fb/seq"
-        chown -R 1000:1000 "$SHARE/fb/seq/$name"
-        ;;
-    *)
-        die "prep 은 smallread, seqread 만 크기를 받는다: $kind"
-        ;;
-    esac
-    rm -rf /tmp/kda-prep
-    echo "KDA_PREP $kind $n 끝"
+    fb_run "$f" "" || { echo "kda-task: prep seqread $n 실패" >&2; return 1; }
 }
 
 prep() {
@@ -162,6 +238,9 @@ EOF
     # 멈춘다(12/01 test99 시험). 작업은 읽기만 하므로 입력 파일만 작업 사용자(uid 1000, dcuuser) 소유로 둔다.
     chown -R 1000:1000 "$SHARE/fb/seq" "$RD_DIR"
     touch "$SHARE/fb/.prepared2" "$RD_DIR/.ready"
+    # 읽기 작업은 목록 순서로 읽고, 정한 입력이 없으면 이 기본 입력을 쓴다(정한 것이 있으면 그대로 둔다).
+    rd_list "$RD_DIR" || return 1
+    drop_cache "$(seq_file 256)" "$RD_DIR" || return 1
     rm -rf /tmp/kda-prep
     echo "KDA_PREP 끝"
 }
@@ -192,50 +271,54 @@ for i in range($n):
         make -C "$SHARE/linux-6.6" O="$out/kb" -s tinyconfig > /dev/null && make -C "$SHARE/linux-6.6" O="$out/kb" -s -j1 2>&1 | tail -n 5
         ;;
     seqread)
-        local mib="${amount:-256}" name n
+        local mib="${amount:-256}" size f left n rec
         is_count "$mib" || die "seqread 양(MiB)이 양의 정수가 아니다: $mib"
-        name=$(seq_name "$mib")
-        [ "$(stat -c %s "$(seq_file "$mib")" 2>/dev/null)" = "$(( mib * 1048576 ))" ] \
-            || die "seqread ${mib}MiB 파일이 없다(sudo kda-task prep seqread $mib)"
-        # 128KiB 읽기 n 번 = 파일 끝까지 한 번
-        n=$(( mib * 8 ))
-        cat > "$out/seq.f" <<EOF
-set \$dir=$SHARE/fb/seq
-define file name=$name,path=\$dir,size=${mib}m,prealloc,reuse
-define process name=seqread,instances=1
-{
-  thread name=seqreadthread,memsize=128k,instances=1
-  {
-    flowop read name=seqread1,filename=$name,iosize=128k
-    flowop finishoncount name=finish,value=$(fb_finish "$n" 2)
-  }
-}
-run 3600
-EOF
-        fb_run "$out/seq.f" "$n"
+        size=$(seq_input) || die "순차 읽기 입력 파일이 없다(sudo kda-task prep seqread <MiB>)"
+        f=$(seq_file "$size")
+        # 앞 작업이나 다른 경로가 읽어 캐시에 남긴 것부터 비운다(count=0 이면 파일 전체).
+        dd if="$f" iflag=nocache count=0 status=none || return 3
+        left=$mib
+        while [ "$left" -gt 0 ]; do
+            n=$(( left < size ? left : size ))
+            # 128KiB 읽기 n*8 번. 읽은 부분은 바로 캐시에서 비운다. 남은 양이 있으면 처음부터 다시 읽는다.
+            rec=$(LC_ALL=C dd if="$f" of=/dev/null bs=128K count=$(( n * 8 )) iflag=nocache,fullblock status=noxfer 2>&1) || return 3
+            [ "${rec%%$'\n'*}" = "$(( n * 8 ))+0 records in" ] || { echo "kda-task: seqread 읽은 양이 다르다: $rec" >&2; return 3; }
+            left=$(( left - n ))
+        done
+        echo "KDA_READ seqread mib=$mib input_mib=$size"
         ;;
     smallread)
-        local n="${amount:-10000}" d
+        local n="${amount:-10000}" size d
         is_count "$n" || die "smallread 양이 양의 정수가 아니다: $n"
-        d=$(rd_dir "$n")
-        [ -f "$d/.ready" ] || { [ "$n" = 10000 ] && [ -f "$SHARE/fb/.prepared2" ]; } \
-            || die "smallread $n 개 입력 모음이 없다(sudo kda-task prep smallread $n)"
-        cat > "$out/rd.f" <<EOF
-set \$dir=$d
-define fileset name=rdset,path=\$dir,size=4k,entries=$n,dirwidth=1000,prealloc=100,reuse
-define process name=fileread,instances=1
-{
-  thread name=filereadthread,memsize=10m,instances=1
-  {
-    flowop openfile name=openfile1,filesetname=rdset,fd=1
-    flowop readwholefile name=readfile1,fd=1,iosize=4k
-    flowop closefile name=closefile1,fd=1
-    flowop finishoncount name=finish,value=$(fb_finish "$n" 4)
-  }
-}
-run 3600
-EOF
-        fb_run "$out/rd.f" $(( 3 * n ))
+        size=$(rd_input) || die "작은 파일 읽기 입력 모음이 없다(sudo kda-task prep smallread <개수>)"
+        d=$(rd_dir "$size")
+        # 목록 순서로 파일을 하나씩 열어 다 읽고 닫는다. 읽은 파일은 바로 캐시에서 비운다. 수가 모음보다 크면 처음부터 다시 읽는다.
+        python3 - "$d" "$n" <<'PY'
+import os
+import sys
+
+folder, want = sys.argv[1], int(sys.argv[2])
+with open(os.path.join(folder, ".list")) as handle:
+    names = handle.read().split()
+if not names:
+    print("kda-task: 작은 파일 읽기 목록이 비었다", file=sys.stderr)
+    sys.exit(3)
+files = 0
+nbytes = 0
+while files < want:
+    for name in names[: want - files]:
+        fd = os.open(os.path.join(folder, name), os.O_RDONLY)
+        try:
+            nbytes += len(os.read(fd, 1 << 16))
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+        files += 1
+if nbytes != files * 4096:
+    print(f"kda-task: 작은 파일 읽기 {nbytes} 바이트, 의도 {files * 4096}", file=sys.stderr)
+    sys.exit(3)
+print(f"KDA_READ smallread files={files} input_files={len(names)}")
+PY
         ;;
     smallcreate)
         local n="${amount:-10000}"
@@ -265,8 +348,8 @@ EOF
 t0=$(date +%s.%N)
 if [ -n "$limit" ]; then
     # 하위 프로세스까지 같은 프로세스 묶음으로 SIGALRM 을 받는다. --preserve-status 로 종료 코드 142(128 + 14)를 돌려준다.
-    export -f work fb_run fb_finish die rd_dir seq_name seq_file is_count
-    export task out amount SHARE FB
+    export -f work fb_run fb_finish die rd_dir seq_name seq_file is_count seq_input rd_input
+    export task out amount SHARE FB SEQ_MARK RD_MARK
     timeout --preserve-status -s ALRM "$limit" bash -c work
     rc=$?
 else
